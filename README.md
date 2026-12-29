@@ -51,6 +51,42 @@ bash scripts/05-deploy.sh rollback    # undo it
 bash scripts/06-test-pull-request.sh
 ```
 
+## Results
+
+**First deploy.** The checks took 6 seconds, AWS 8 and Azure 13. Each deploy job then confirmed that its live site was serving the new commit.
+
+![All three jobs passing](screenshots/07-first-deploy.png)
+
+**New release.** One push moved both clouds from `lab-v1` to `lab-v2`.
+
+![AWS and Azure both on lab-v2](screenshots/09-both-sites-v2.png)
+
+**Rollback.** I reverted the commit and pushed. The same pipeline put `lab-v1` back, and `lab-v2` stayed in the history.
+
+![Both sites back on lab-v1 with a new commit](screenshots/10-rollback.png)
+
+**A broken page.** I opened a pull request with the closing `</html>` tag missing. The check failed, both deploys were skipped, and the live sites didn't change.
+
+![Validate failed, both deploys skipped](screenshots/11-pr-blocked.png)
+
+## How the trust works
+
+GitHub gives each run a signed token that names the repository and branch. AWS and Azure check that text before they let the run in.
+
+| | AWS | Azure |
+|---|---|---|
+| Identity | IAM role | App registration |
+| Who can use it | Trust policy | Federated credential |
+| What it can do | One bucket, one CloudFront distribution | One storage account |
+
+![AWS role trusting only this repository's main branch](screenshots/02-aws-trust-policy.png)
+
+![Azure federated credential, with no client secrets](screenshots/04-azure-federated-credential.png)
+
+The repository stores no secrets at all.
+
+![No secrets in GitHub](screenshots/06-no-secrets.png)
+
 ## The OIDC subject format changed
 
 Many guides trust `repo:OWNER/REPO:ref:refs/heads/main`. Repositories created after July 15, 2026 send numeric IDs as well:
@@ -66,6 +102,7 @@ With the older text, both clouds refuse the sign-in. The IDs also mean that some
 - **Approvals:** a staging site and a GitHub Environment with a required reviewer before production.
 - **Branch protection:** `main` should require a reviewed pull request and a passing check.
 - **Both or neither:** the two deploys run separately, so one cloud can update while the other fails.
+- **Stronger checks:** validation only searches for a few pieces of text. I would add an HTML validator and a link checker.
 - **Deleted files:** the S3 sync removes files that are no longer in the site; the Azure upload doesn't.
 - **Terraform** for the cloud resources.
 
