@@ -1,0 +1,6 @@
+.lab-*
+*.pem
+*.env
+*secret*
+*.docx
+linkedin-post.md

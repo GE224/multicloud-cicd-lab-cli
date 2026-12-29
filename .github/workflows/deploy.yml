@@ -1,0 +1,120 @@
+name: Multi-cloud static site deployment
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+# Default for every job: read the code, nothing else.
+permissions:
+  contents: read
+
+concurrency:
+  group: site-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # CI: runs on pull requests and on main. Has no cloud access.
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Validate site
+        run: |
+          test -f site/index.html
+          grep -qx "ok" site/health.txt
+          grep -qi "<html" site/index.html
+          grep -qi "</html>" site/index.html
+          grep -q "Release: " site/index.html
+
+      - name: Stamp the build with its commit
+        run: echo "$GITHUB_SHA" > site/version.txt
+
+      - name: Save the build (both clouds get this exact copy)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: site
+          path: site/
+          if-no-files-found: error
+          retention-days: 7
+
+  # CD: main only, and only after validate passes.
+  deploy-aws:
+    needs: validate
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # lets this job ask GitHub for an OIDC token
+    env:
+      S3_BUCKET: ${{ vars.S3_BUCKET }}
+      DISTRIBUTION_ID: ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}
+      SITE_URL: ${{ vars.AWS_SITE_URL }}
+    steps:
+      - name: Download the build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: site
+          path: site
+
+      - name: AWS login using OIDC
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Deploy to S3
+        run: aws s3 sync site/ "s3://$S3_BUCKET/" --delete --cache-control "public, max-age=0, must-revalidate"
+
+      - name: Clear the CloudFront cache
+        run: aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION_ID" --paths "/*"
+
+      - name: Verify the live site serves this commit
+        run: |
+          for _ in $(seq 1 18); do
+            LIVE=$(curl -fsS "$SITE_URL/version.txt" || true)
+            if [ "$LIVE" = "$GITHUB_SHA" ]; then echo "AWS is serving $LIVE"; exit 0; fi
+            sleep 10
+          done
+          echo "::error::AWS is serving '$LIVE', expected $GITHUB_SHA"; exit 1
+
+  deploy-azure:
+    needs: validate
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    env:
+      STORAGE_ACCOUNT: ${{ vars.AZURE_STORAGE_ACCOUNT }}
+      SITE_URL: ${{ vars.AZURE_SITE_URL }}
+    steps:
+      - name: Download the build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: site
+          path: site
+
+      - name: Azure login using OIDC
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy to Azure static website
+        run: |
+          az storage blob upload-batch --account-name "$STORAGE_ACCOUNT" --auth-mode login \
+            --source site --destination '$web' --overwrite \
+            --content-cache-control "public, max-age=0, must-revalidate"
+
+      - name: Verify the live site serves this commit
+        run: |
+          for _ in $(seq 1 18); do
+            LIVE=$(curl -fsS "$SITE_URL/version.txt" || true)
+            if [ "$LIVE" = "$GITHUB_SHA" ]; then echo "Azure is serving $LIVE"; exit 0; fi
+            sleep 10
+          done
+          echo "::error::Azure is serving '$LIVE', expected $GITHUB_SHA"; exit 1
